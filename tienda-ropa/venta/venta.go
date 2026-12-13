@@ -1,3 +1,4 @@
+// Package venta gestiona las órdenes de compra, los ítems seleccionados y el descuento de stock.
 package venta
 
 import (
@@ -8,101 +9,141 @@ import (
 	"tienda-ropa/inventario"
 )
 
+// ItemVenta representa una línea de detalle dentro de una orden de venta.
 type ItemVenta struct {
 	producto  inventario.Vendible
 	cantidad  int
 	descuento float64
 }
 
-// NewItemVenta crea y valida una línea de venta.
+// NewItemVenta crea y valida una línea de venta verificando producto, cantidad, descuento y stock.
 func NewItemVenta(producto inventario.Vendible, cantidad int, descuento float64) (*ItemVenta, error) {
 	if producto == nil {
-		return nil, errors.New("el producto no puede ser nulo")
+		return nil, errors.New("el producto del ítem no puede ser nulo")
 	}
 	if cantidad <= 0 {
 		return nil, errors.New("la cantidad debe ser mayor a 0")
 	}
 	if descuento < 0 || descuento > 100 {
-		return nil, errors.New("el descuento debe estar entre 0% y 100%")
+		return nil, errors.New("el descuento debe estar entre 0 y 100")
 	}
-	return &ItemVenta{producto: producto, cantidad: cantidad, descuento: descuento}, nil
+	if cantidad > producto.Stock() {
+		return nil, fmt.Errorf("stock insuficiente para %s (disponible: %d, solicitado: %d)",
+			producto.Nombre(), producto.Stock(), cantidad)
+	}
+	return &ItemVenta{
+		producto:  producto,
+		cantidad:  cantidad,
+		descuento: descuento,
+	}, nil
 }
 
-func (iv ItemVenta) Producto() inventario.Vendible { return iv.producto }
-func (iv ItemVenta) Cantidad() int                 { return iv.cantidad }
-func (iv ItemVenta) Descuento() float64            { return iv.descuento }
+// Producto retorna el artículo Vendible asociado a la línea de venta.
+func (i ItemVenta) Producto() inventario.Vendible { return i.producto }
 
-// Subtotal calcula el valor de la línea aplicando su porcentaje de descuento.
-func (iv ItemVenta) Subtotal() float64 {
-	bruto := iv.producto.Precio() * float64(iv.cantidad)
-	return bruto - (bruto * iv.descuento / 100.0)
+// Cantidad retorna el número de unidades solicitadas en la línea de venta.
+func (i ItemVenta) Cantidad() int { return i.cantidad }
+
+// Descuento retorna el porcentaje de descuento aplicado (0 a 100).
+func (i ItemVenta) Descuento() float64 { return i.descuento }
+
+// Subtotal calcula el importe neto de la línea aplicando el porcentaje de descuento.
+func (i ItemVenta) Subtotal() float64 {
+	bruto := float64(i.cantidad) * i.producto.Precio()
+	return bruto * (1 - i.descuento/100.0)
 }
 
+// Venta agrupa una colección cronológica de ítems para un cliente hasta su confirmación.
 type Venta struct {
-	id         string
+	numero     string
 	cliente    string
 	items      []ItemVenta
 	confirmada bool
 }
 
-// NewVenta inicia una orden de compra abierta para un cliente.
-func NewVenta(id, cliente string) (*Venta, error) {
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(cliente) == "" {
-		return nil, errors.New("el ID de venta y el cliente son obligatorios")
+// NewVenta inicializa una orden de venta abierta validando su número y el nombre del cliente.
+func NewVenta(numero, cliente string) (*Venta, error) {
+	if strings.TrimSpace(numero) == "" || strings.TrimSpace(cliente) == "" {
+		return nil, errors.New("el número de venta y el nombre del cliente son obligatorios")
 	}
 	return &Venta{
-		id:      strings.ToUpper(strings.TrimSpace(id)),
+		numero:  strings.TrimSpace(numero),
 		cliente: strings.TrimSpace(cliente),
 		items:   make([]ItemVenta, 0),
 	}, nil
 }
 
-func (v Venta) ID() string         { return v.id }
-func (v Venta) Cliente() string    { return v.cliente }
-func (v Venta) Confirmada() bool   { return v.confirmada }
-func (v Venta) Items() []ItemVenta { return append([]ItemVenta(nil), v.items...) }
+// Numero retorna el identificador único de la orden de venta.
+func (v Venta) Numero() string { return v.numero }
 
-// AgregarItem añade una línea verificando que haya stock suficiente.
+// Cliente retorna el nombre del comprador asociado a la venta.
+func (v Venta) Cliente() string { return v.cliente }
+
+// Confirmada indica si la orden ya fue cerrada y descontada del inventario.
+func (v Venta) Confirmada() bool { return v.confirmada }
+
+// Items retorna una copia defensiva del slice de ítems agregados a la venta.
+func (v Venta) Items() []ItemVenta {
+	return append([]ItemVenta(nil), v.items...)
+}
+
+// AgregarItem incorpora una línea de venta verificando el stock acumulado por código SKU.
 func (v *Venta) AgregarItem(item ItemVenta) error {
 	if v.confirmada {
-		return errors.New("la venta ya fue confirmada")
+		return errors.New("no se pueden agregar ítems a una venta ya confirmada")
 	}
-	acumulado := item.Cantidad()
-	for _, actual := range v.items {
-		if actual.Producto().Codigo() == item.Producto().Codigo() {
-			acumulado += actual.Cantidad()
+	if item.producto == nil || item.cantidad <= 0 {
+		return errors.New("ítem de venta inválido")
+	}
+
+	acumulado := item.cantidad
+	for _, existente := range v.items {
+		if existente.producto.Codigo() == item.producto.Codigo() {
+			acumulado += existente.cantidad
 		}
 	}
-	if acumulado > item.Producto().Stock() {
-		return fmt.Errorf("stock insuficiente para %s (disponible: %d, solicitado: %d)",
-			item.Producto().Nombre(), item.Producto().Stock(), acumulado)
+	if acumulado > item.producto.Stock() {
+		return fmt.Errorf("stock acumulado insuficiente para %s (disponible: %d, acumulado: %d)",
+			item.producto.Nombre(), item.producto.Stock(), acumulado)
 	}
+
 	v.items = append(v.items, item)
 	return nil
 }
 
-// SubtotalNeto suma los subtotales de todas las líneas antes de impuestos.
-func (v Venta) SubtotalNeto() float64 {
+// Subtotal calcula la suma de los subtotales netos de todos los ítems de la venta.
+func (v Venta) Subtotal() float64 {
 	var total float64
-	for _, item := range v.items {
-		total += item.Subtotal()
+	for _, it := range v.items {
+		total += it.Subtotal()
 	}
 	return total
 }
 
-// Confirmar cierra la venta y descuenta el stock real de cada producto.
+// Confirmar valida existencias, descuenta el stock en inventario y marca la venta como confirmada.
 func (v *Venta) Confirmar() error {
 	if v.confirmada {
 		return errors.New("la venta ya fue confirmada anteriormente")
 	}
 	if len(v.items) == 0 {
-		return errors.New("no se puede confirmar una venta vacía")
+		return errors.New("no se puede confirmar una venta sin ítems")
 	}
-	for _, item := range v.items {
-		if err := item.Producto().DescontarStock(item.Cantidad()); err != nil {
+
+	// Verificación previa de disponibilidad total por SKU para garantizar atomicidad
+	requerido := make(map[string]int)
+	for _, it := range v.items {
+		requerido[it.producto.Codigo()] += it.cantidad
+		if requerido[it.producto.Codigo()] > it.producto.Stock() {
+			return fmt.Errorf("stock insuficiente al confirmar para %s", it.producto.Nombre())
+		}
+	}
+
+	for _, it := range v.items {
+		if err := it.producto.DescontarStock(it.cantidad); err != nil {
 			return err
 		}
 	}
+
 	v.confirmada = true
 	return nil
 }
